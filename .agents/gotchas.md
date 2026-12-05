@@ -1127,6 +1127,13 @@ with it. New findings go in the matching section.
   `beforeinput` is not wired (it double-delivered). The sink's blur is
   a real keyboard leave only if focus didn't land on one of our canvases —
   resolved in a microtask after the redirect churn.
+- **`ev.code` alone loses the shift level of on-screen keyboards**: Android
+  sends "!" as `Digit1` with no Shift keydown (shiftKey set or not), or
+  with no code; the app (US keymap) saw "1". A digit/symbol `ev.key` that
+  the app's Shift state would type differently on the same key (or that
+  has no code) goes as a whole chord at that level (`levelKey`/
+  `levelChord`, input.ts). Letters are left out (Caps Lock), as are
+  chords with Ctrl/Alt/Meta and keys whose US character is elsewhere.
 - Programmatic `focus()` scrolls the page unless given `{ preventScroll: true }`.
 - **Input regions are hit elements, not canvases**: the DOM does the
   picking, and a surface with a region gets its canvas `pointer-events:

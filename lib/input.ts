@@ -234,8 +234,20 @@ function browserLocks(ev: Pick<KeyboardEvent, 'getModifierState' | 'shiftKey'> &
 }
 /** How long a paste chord's keys wait for the browser's paste event. */
 const PASTE_WAIT_MS = 300;
-const KEY_CTRL = 29, KEY_META_LEFT = 125, KEY_META_RIGHT = 126;
+const KEY_CTRL = 29, KEY_SHIFT = 42, KEY_META_LEFT = 125, KEY_META_RIGHT = 126;
 const isMeta = (code: number) => code === KEY_META_LEFT || code === KEY_META_RIGHT;
+const isShift = (code: number) => code === KEY_SHIFT || code === 54;
+// a digit or symbol → [evdev code, shifted] on the US layout (the core's
+// keymap). Letters are left out: Caps Lock decides their level too.
+const US_LEVEL = new Map<string, [number, boolean]>();
+{
+  const plain = '1234567890-=[];\'`\\,./', shifted = '!@#$%^&*()_+{}:"~|<>?';
+  const codes = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 26, 27, 39, 40, 41, 43, 51, 52, 53];
+  codes.forEach((code, i) => {
+    US_LEVEL.set(plain[i], [code, false]);
+    US_LEVEL.set(shifted[i], [code, true]);
+  });
+}
 // modifiers and locks (their releases do arrive under Cmd on macOS)
 const MODIFIERS = new Set([42, 54, 29, 97, 56, 100, 125, 126, 58, 69]);
 
@@ -501,11 +513,44 @@ export function createInput(options: InputOptions): Input {
     for (const m of metas) if (metaHeld.has(m)) press(conn, m);
   }
 
+  // The character the browser says a key typed, when the Shift keys the app
+  // has down would make that key type another one. On-screen keyboards
+  // (Android) send "!" as Digit1 with no Shift press before it, sometimes
+  // with no code at all (then its US key, whatever the level); a non-US
+  // layout's Shift+Digit1 can type "1". The
+  // app gets the key at the browser's level, sent whole at the press like
+  // appleChord (no release depends on the keyup): Shift down and up around
+  // it, or the held Shift keys up and down again around it.
+  function levelKey(ev: KeyboardEvent, code: number | undefined): [number, boolean] | null {
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return null;
+    const level = US_LEVEL.get(ev.key);
+    if (!level) return null;
+    if (code === undefined) return level; // no code: its character is all there is
+    return code === level[0] && level[1] !== [...pressed].some(isShift) ? level : null;
+  }
+  function levelChord(conn: number, code: number, shift: boolean) {
+    const shifts = [...pressed].filter(isShift);
+    const add = shift && !shifts.length, lift = !shift ? shifts : [];
+    if (add) sendKey(conn, KEY_SHIFT, true);
+    for (const s of lift) unpress(conn, s);
+    sendKey(conn, code, true);
+    sendKey(conn, code, false);
+    if (add) sendKey(conn, KEY_SHIFT, false);
+    for (const s of lift) press(conn, s);
+  }
+
   sink.addEventListener('keydown', (ev) => {
     readLocks(ev);
     if (!active || ev.isComposing || ev.keyCode === 229) return; // IME owns it
     clipboard?.gesture();
     const code = EVDEV[ev.code];
+    const level = levelKey(ev, code);
+    if (level) {
+      syncLocks(ev);
+      levelChord(active.conn, level[0], level[1]);
+      ev.preventDefault();
+      return;
+    }
     if (code !== undefined) {
       const conn = active.conn;
       syncLocks(ev); // first: the app reads the key with the browser's lock state

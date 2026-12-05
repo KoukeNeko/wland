@@ -1084,6 +1084,45 @@ test('input: keys held when the window loses focus (Alt+Tab) are let go of in th
   } finally { t.done(); }
 });
 
+test('input: a key typing another level than the app\'s Shift state would (an on-screen keyboard\'s "!" as Digit1, no Shift press; no code at all; Shift+Digit1 typing "1") reaches the app as that level, whole at the press', async () => {
+  const t = pageSetup();
+  try {
+    const keys = () => t.calls.filter((c) => c[0] === 'key').map((c) => `${c[4] ? '+' : '-'}${c[3]}`);
+    // Android: "!" on Digit1, shiftKey set or not, no Shift keydown before it
+    for (const shiftKey of [true, false]) {
+      t.calls.length = 0;
+      const down = t.keyEv('Digit1', { key: '!', shiftKey });
+      t.sink.dispatch('keydown', down);
+      t.sink.dispatch('keyup', t.keyEv('Digit1', { key: '!', shiftKey }));
+      assert.deepEqual(keys(), ['+42', '+2', '-2', '-42'], `shiftKey ${shiftKey}`);
+      assert.equal(down.prevented, true);
+    }
+    // no code: the character's US key
+    t.calls.length = 0;
+    t.sink.dispatch('keydown', t.keyEv('', { key: '?' }));
+    t.sink.dispatch('keydown', t.keyEv('', { key: '/' }));
+    assert.deepEqual(keys(), ['+42', '+53', '-53', '-42', '+53', '-53']);
+    // Shift held, the layout's Shift+Digit1 is "1": the held Shift goes up around it
+    t.calls.length = 0;
+    t.sink.dispatch('keydown', t.keyEv('ShiftLeft', { key: 'Shift', shiftKey: true }));
+    t.sink.dispatch('keydown', t.keyEv('Digit1', { key: '1', shiftKey: true }));
+    t.sink.dispatch('keyup', t.keyEv('Digit1', { key: '1', shiftKey: true }));
+    t.sink.dispatch('keyup', t.keyEv('ShiftLeft', { key: 'Shift' }));
+    assert.deepEqual(keys(), ['+42', '-42', '+2', '-2', '+42', '-42']);
+    // matching levels, other keys, letters, chords: a plain key as before
+    t.calls.length = 0;
+    t.sink.dispatch('keydown', t.keyEv('Digit1', { key: '1' }));
+    t.sink.dispatch('keyup', t.keyEv('Digit1', { key: '1' }));
+    t.sink.dispatch('keydown', t.keyEv('Digit1', { key: '&' })); // AZERTY: US's "&" is another key, not touched
+    t.sink.dispatch('keyup', t.keyEv('Digit1', { key: '&' }));
+    t.sink.dispatch('keydown', t.keyEv('KeyA', { key: 'A', getModifierState: (k: string) => k === 'CapsLock' }));
+    t.sink.dispatch('keyup', t.keyEv('KeyA', { key: 'A' }));
+    t.sink.dispatch('keydown', t.keyEv('Digit1', { key: '!', ctrlKey: true }));
+    t.sink.dispatch('keyup', t.keyEv('Digit1', { key: '!', ctrlKey: true }));
+    assert.deepEqual(keys(), ['+2', '-2', '+2', '-2', '+30', '-30', '+2', '-2']);
+  } finally { t.done(); }
+});
+
 test('input (Apple): Cmd+V is the paste chord and reaches the app as a whole Ctrl+V after the selection; Cmd+C as Ctrl+C; Ctrl+V is a plain key, sent at once', async () => {
   const t = pageSetup({}, 'prompt', { platform: 'MacIntel' });
   try {
