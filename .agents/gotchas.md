@@ -1124,7 +1124,12 @@ with it. New findings go in the matching section.
 - **Keyboard focus lives on one hidden contenteditable IME sink**, not on
   canvases (they can't compose). One keydown listener: keys with
   `isComposing || keyCode === 229` go to composition, all others to evdev.
-  `beforeinput` is not wired (it double-delivered). The sink's blur is
+  `beforeinput` is wired for `insertText` outside a composition only
+  (on-screen keyboards commit emoji, € and the like that way after a 229
+  keydown): the keys evdev took are cancelled at keydown, so the browser
+  fires no beforeinput for them; composed text stays compositionend's (a
+  wider beforeinput double-delivered). Text input on: commit_string;
+  off: what the US keymap types, as keys (`usKey`). The sink's blur is
   a real keyboard leave only if focus didn't land on one of our canvases —
   resolved in a microtask after the redirect churn.
 - **`ev.code` alone loses the shift level of on-screen keyboards**: Android

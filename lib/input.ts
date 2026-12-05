@@ -248,6 +248,17 @@ const US_LEVEL = new Map<string, [number, boolean]>();
     US_LEVEL.set(shifted[i], [code, true]);
   });
 }
+const US_LETTERS = [30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44]; // a…z
+/** A character as a key on the US layout: [evdev code, shifted], letters
+ *  at the level that types them with Caps Lock as it is; null if it has none. */
+function usKey(ch: string, capsLock: boolean): [number, boolean] | null {
+  if (ch === ' ') return [57, false];
+  const level = US_LEVEL.get(ch);
+  if (level) return level;
+  if (!/^[a-zA-Z]$/.test(ch)) return null;
+  const upper = ch <= 'Z';
+  return [US_LETTERS[ch.toLowerCase().charCodeAt(0) - 97], upper !== capsLock];
+}
 // modifiers and locks (their releases do arrive under Cmd on macOS)
 const MODIFIERS = new Set([42, 54, 29, 97, 56, 100, 125, 126, 58, 69]);
 
@@ -641,6 +652,33 @@ export function createInput(options: InputOptions): Input {
       });
     }
     sink.textContent = '';
+  });
+  // Text inserted outside any composition: on-screen keyboards (Android)
+  // commit emoji, €, a suggestion's word this way — a keydown with keyCode
+  // 229 (skipped above), then this. Keys the keydown listener sent were
+  // cancelled there, so the browser inserts nothing for them and no
+  // beforeinput comes (no double delivery); composed text is
+  // compositionend's (insertCompositionText, isComposing). An app with its
+  // text input enabled gets it as commit_string; one without gets what the
+  // US keymap can type as keys, and nothing else.
+  sink.addEventListener('beforeinput', (ev: InputEvent) => {
+    if (ev.isComposing || ev.inputType !== 'insertText' || !ev.data) return;
+    ev.preventDefault(); // nothing lands in the sink
+    if (!active) return;
+    const conn = active.conn, text = ev.data;
+    if (textInput.has(conn)) {
+      later(() => engine.textInputCommit(conn, text));
+      return;
+    }
+    for (const ch of text) {
+      const k = usKey(ch, locks.capsLock);
+      if (k) levelChord(conn, k[0], k[1]);
+    }
+  });
+  // what a beforeinput could not cancel (Android's IME commits) is cleared
+  // once in, outside a composition (the IME keeps its own text in there)
+  sink.addEventListener('input', (ev: InputEvent) => {
+    if (!ev.isComposing) sink.textContent = '';
   });
 
   // --- pointer: delegated, so windows can be mounted anywhere --------------

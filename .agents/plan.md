@@ -724,7 +724,10 @@ Any of them is fair game to lift.
   it reads garbage on a stream link). Input event times are the page's
   clock everywhere.
 - Keymap is canned US; composed input (dead keys, CJK, emoji) works via
-  text-input-v3 + a hidden IME sink.
+  text-input-v3 + a hidden IME sink, and so does text an on-screen
+  keyboard inserts uncomposed (beforeinput insertText). An app without an
+  enabled text input gets only what the US keymap types (no emoji or €:
+  that needs a per-conn keymap swap, wtype's trick).
 - One zwp_text_input_v3 per client: a second get_text_input replaces the
   first, which gets no leave and no more events (GTK3/4 make one, on their
   seat; Firefox's goes through GTK's). Wayland seat objects beyond 8 of a

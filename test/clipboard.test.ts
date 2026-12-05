@@ -1123,6 +1123,48 @@ test('input: a key typing another level than the app\'s Shift state would (an on
   } finally { t.done(); }
 });
 
+test('input: text inserted outside a composition (an on-screen keyboard\'s emoji, €) is commit_string to an app with text input on; without, what the US keymap types goes as keys and the rest is dropped; composed text and other input types are left alone', async () => {
+  const t = pageSetup();
+  try {
+    const beforeinput = (data: string | null, more: Record<string, unknown> = {}) => {
+      const ev = { inputType: 'insertText', data, isComposing: false, ...more, prevented: false, preventDefault() { ev.prevented = true; } };
+      t.sink.dispatch('beforeinput', ev);
+      return ev;
+    };
+    const seen = () => t.calls.filter((c) => c[0] === 'key' || c[0] === 'textInputCommit')
+      .map((c) => c[0] === 'key' ? `${c[4] ? '+' : '-'}${c[3]}` : `commit ${c[2]}`);
+    // Android: keydown 229 (skipped), then the text
+    t.sink.dispatch('keydown', t.keyEv('', { key: 'Unidentified', keyCode: 229 }));
+    t.input.handle({ type: 'text-input', conn: 3, active: true, x: 0, y: 0, width: 0, height: 0 } as any);
+    const ev = beforeinput('😀');
+    beforeinput('€');
+    assert.equal(ev.prevented, true, 'nothing lands in the sink');
+    assert.deepEqual(seen(), ['commit 😀', 'commit €']);
+    // composed text is compositionend's; other input types aren't text
+    t.calls.length = 0;
+    const composing = beforeinput('é', { isComposing: true, inputType: 'insertCompositionText' });
+    beforeinput(null, { inputType: 'deleteContentBackward' });
+    assert.deepEqual(seen(), []);
+    assert.equal(composing.prevented, false, 'the IME keeps its composition');
+    // an uncancelled insert is cleared once in (not mid-composition)
+    t.sink.textContent = 'x';
+    t.sink.dispatch('input', { isComposing: true });
+    assert.equal(t.sink.textContent, 'x');
+    t.sink.dispatch('input', { isComposing: false });
+    assert.equal(t.sink.textContent, '');
+    // text input off: US keys (letters at Caps Lock's level), the rest dropped
+    t.input.handle({ type: 'text-input', conn: 3, active: false, x: 0, y: 0, width: 0, height: 0 } as any);
+    t.calls.length = 0;
+    beforeinput('aB!😀 ');
+    assert.deepEqual(seen(), ['+30', '-30', '+42', '+48', '-48', '-42', '+42', '+2', '-2', '-42', '+57', '-57']);
+    t.calls.length = 0;
+    t.sink.dispatch('keydown', t.keyEv('', { key: 'Unidentified', keyCode: 229, getModifierState: (k: string) => k === 'CapsLock' }));
+    beforeinput('aB');
+    assert.deepEqual(seen(), ['+42', '+30', '-30', '-42', '+48', '-48']);
+    await settle(); // (the text-input toggles refocused the sink: its blur check runs in a microtask)
+  } finally { t.done(); }
+});
+
 test('input (Apple): Cmd+V is the paste chord and reaches the app as a whole Ctrl+V after the selection; Cmd+C as Ctrl+C; Ctrl+V is a plain key, sent at once', async () => {
   const t = pageSetup({}, 'prompt', { platform: 'MacIntel' });
   try {
