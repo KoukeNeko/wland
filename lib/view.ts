@@ -48,8 +48,8 @@
 // below are the contract.
 
 import {
-  ROLE_CURSOR, ROLE_DND_ICON, ROLE_NONE, ROLE_POPUP, ROLE_SUBSURFACE, ROLE_TOPLEVEL, stackOrder,
-  type CommitEvent, type Engine, type Event, type Role,
+  ROLE_CURSOR, ROLE_DND_ICON, ROLE_IM_POPUP, ROLE_NONE, ROLE_POPUP, ROLE_SUBSURFACE, ROLE_TOPLEVEL, stackOrder,
+  type CommitEvent, type Engine, type Event, type ImTarget, type Role,
 } from './engine.ts';
 import { make2DPresenter, makeGLPresenter, probeWebGL, type Pixels, type Presenter } from './present.ts';
 
@@ -388,6 +388,25 @@ export function createView(options: ViewOptions): View {
     st.zIndex = '30';
   }
 
+  // an input method's popup goes in the window of the text input it serves
+  // (another client's), above its surfaces and input-inert; hidden with no
+  // such window
+  function placeImPopup(s: Surface, x: number, y: number, target: ImTarget | null | undefined) {
+    const st = s.canvas.style;
+    const win = target ? windows.get(keyOf(target.conn, target.root)) : undefined;
+    if (!win) {
+      st.display = 'none';
+      return;
+    }
+    if (s.canvas.parentElement !== win.origin) win.origin.appendChild(s.canvas);
+    st.display = 'block';
+    st.position = 'absolute';
+    st.left = `${x}px`;
+    st.top = `${y}px`;
+    st.zIndex = '1000';
+    st.pointerEvents = 'none';
+  }
+
   // The window's box is its geometry: the element takes its size, and the
   // surface origin sits at minus its position (a titlebar subsurface above
   // the toplevel is inside the box, a shadow margin outside). Any commit in
@@ -478,6 +497,9 @@ export function createView(options: ViewOptions): View {
       }
       case ROLE_DND_ICON:
         layoutIcon(s);
+        break;
+      case ROLE_IM_POPUP:
+        placeImPopup(s, ev.x, ev.y, ev.target);
         break;
       default:
         // no role yet, or a cursor image: not shown in place (a cursor image
@@ -708,6 +730,7 @@ export function createView(options: ViewOptions): View {
           s.parent = ev.parent ?? (ev.role === ROLE_TOPLEVEL ? 0 : ev.root);
           s.z = ev.z ?? 0;
           if (ev.role === ROLE_DND_ICON) layoutIcon(s);
+          else if (ev.role === ROLE_IM_POPUP) placeImPopup(s, parseFloat(s.canvas.style.left) || 0, parseFloat(s.canvas.style.top) || 0, ev.target);
           else if ((ev.role === ROLE_CURSOR || ev.role === ROLE_NONE) && (!overlay || overlay.s !== s)) s.canvas.style.display = 'none';
           applyRegion(s);
           restack(ev.conn, ev.root);
@@ -737,6 +760,10 @@ export function createView(options: ViewOptions): View {
         // window geometry): the canvas and its hit element follow; or
         // restacked by its parent's (place_above / place_below)
         const s = surfaces.get(keyOf(ev.conn, ev.surface));
+        if (s && s.role === ROLE_IM_POPUP) {
+          placeImPopup(s, ev.x, ev.y, ev.target);
+          break;
+        }
         if (!s || (s.role !== ROLE_SUBSURFACE && s.role !== ROLE_POPUP)) break;
         s.canvas.style.left = `${ev.x}px`;
         s.canvas.style.top = `${ev.y}px`;

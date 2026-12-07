@@ -458,6 +458,19 @@ export fn wland_surface_parent(conn_id: u32, surface_id: u32) u32 {
     return compositor.surfaceParent(conn_id, surface_id);
 }
 
+/// The window an input method's popups (role 6) sit in: the conn and root
+/// surface of the text input it serves (0: none). Their abs x/y count
+/// from that root's origin.
+export fn wland_im_target_conn() u32 {
+    return if (compositor.im_active) compositor.im_target else 0;
+}
+
+export fn wland_im_target_root() u32 {
+    if (!compositor.im_active) return 0;
+    const conn = compositor.conns.get(compositor.im_target) orelse return 0;
+    return compositor.surfaceRoot(compositor.im_target, conn.ti_focus_surface);
+}
+
 /// A subsurface's rank in its parent's stack: 1, 2, … above the parent,
 /// −1, −2, … below it; 0 for any other surface.
 export fn wland_surface_z(conn_id: u32, surface_id: u32) i32 {

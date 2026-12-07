@@ -436,6 +436,10 @@ export function createRemoteCore(options: RemoteCoreOptions): CoreExports {
       new Int32Array(real.memory.buffer, geometryAt, 4).set(r ? [r.gx, r.gy, r.gw, r.gh] : [0, 0, 0, 0]);
       return geometryAt;
     },
+    // shortcut: a session host's input method popups are not mirrored (never
+    // shown); mirror im_target when a session link needs a guest input method
+    wland_im_target_conn: () => 0,
+    wland_im_target_root: () => 0,
     wland_take_positions_dirty: () => {
       const d = positionsDirty;
       positionsDirty = false;

@@ -1023,6 +1023,11 @@ fn handleAppMessage(conn: *AppConn, header: wire.Header, msg_bytes: []const u8) 
             }
         } else if (std.mem.eql(u8, iname, "wp_viewporter") and std.mem.eql(u8, msg.name, "get_viewport")) {
             (try conn.surfaceState(args[1].object)).viewport = true;
+        } else if (std.mem.eql(u8, iname, "zwp_virtual_keyboard_v1") and std.mem.eql(u8, msg.name, "keymap")) {
+            // the engine keeps the seat's own keymap (an input method sends
+            // back the one its keyboard grab got): the fd is closed here and
+            // the request goes on as WIRE, fd-less
+            if (conn.fds.pop()) |fd| _ = std.os.linux.close(fd);
         } else if (std.mem.eql(u8, iname, "zwp_linux_dmabuf_v1") and std.mem.eql(u8, msg.name, "create_params")) {
             const old = try conn.dmabuf_params.fetchPut(gpa, args[0].new_id, .{});
             if (old) |kv| { // a live id reused: client bug

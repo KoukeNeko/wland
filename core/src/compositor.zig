@@ -16,7 +16,8 @@ pub const Global = struct { name: u32, interface: []const u8, version: u32 };
 
 /// Globals advertised to every app. Versions are deliberately modest — only
 /// what the POC implements. All are fd-free at these versions except wl_shm
-/// (create_pool) and wl_keyboard.keymap, whose fd paths the server intercepts.
+/// (create_pool), wl_keyboard.keymap (and the input method grab's) and
+/// zwp_virtual_keyboard_v1.keymap, whose fd paths the server intercepts.
 pub const globals = [_]Global{
     // v5 adds wl_surface.offset (fd-free); v6 adds the preferred_buffer_scale
     // (integer fallback for non-fractional clients) and preferred_buffer_
@@ -85,6 +86,16 @@ pub const globals = [_]Global{
     // fd-free at every version.
     .{ .name = 17, .interface = "wp_presentation", .version = 3 },
     // (18 is wland_external_buffer_manager_v1, below: advertised per link)
+    // An input method in the guest (Fcitx5's waylandim): one per seat; it
+    // serves the text input that is active (imSync), takes the keys while
+    // it does (keyboard grab, keymap by FDMSG memfd like wl_keyboard's) and
+    // shows its candidate popup by the caret (Role.im_popup). Otherwise
+    // fd-free.
+    .{ .name = 19, .interface = "zwp_input_method_manager_v2", .version = 1 },
+    // what the input method hands back (keys it did not take): to the
+    // focused client's wl_keyboards. keymap carries an fd, which the relay
+    // closes (the seat's keymap stays: the method sends back the grab's).
+    .{ .name = 20, .interface = "zwp_virtual_keyboard_manager_v1", .version = 1 },
 };
 
 /// linux-dmabuf, advertised only when the relay takes dmabufs: it says so
@@ -234,7 +245,7 @@ const mod_alt: u32 = 1 << 3;
 const mod_num: u32 = 1 << 4; // Mod2: `modifier_map Mod2 { <NMLK> }`, the keypad types' NumLock
 const mod_super: u32 = 1 << 6;
 
-pub const Role = enum(u32) { none = 0, toplevel = 1, subsurface = 2, cursor = 3, popup = 4, dnd_icon = 5 };
+pub const Role = enum(u32) { none = 0, toplevel = 1, subsurface = 2, cursor = 3, popup = 4, dnd_icon = 5, im_popup = 6 };
 
 // wl_data_device_manager.dnd_action bits
 const dnd_action_copy: u32 = 1;
@@ -248,6 +259,9 @@ const Surface = struct {
     toplevel_id: u32 = 0,
     /// xdg_popup object id when role == .popup
     popup_id: u32 = 0,
+    /// zwp_input_popup_surface_v2 id when role == .im_popup; x/y then count
+    /// from the root of the window whose text input the method serves
+    im_popup_id: u32 = 0,
     /// wl_subsurface object id when role == .subsurface (set_position arrives on it)
     sub_obj_id: u32 = 0,
     /// parent wl_surface id for subsurfaces and popups
@@ -1193,6 +1207,21 @@ pub const Compositor = struct {
     /// yet): a selection request without keyboard focus is honoured only
     /// from it (maySetSelection).
     last_input_conn: u32 = 0,
+    /// The seat's zwp_input_method_v2 (0: none), its keyboard grab, the
+    /// conn whose text input it serves and whether it was told activate.
+    im_conn: u32 = 0,
+    im_id: u32 = 0,
+    im_grab_id: u32 = 0,
+    im_target: u32 = 0,
+    im_active: bool = false,
+    /// what the method set since its last commit
+    im_commit: std.ArrayList(u8) = .empty,
+    im_has_commit: bool = false,
+    im_preedit: std.ArrayList(u8) = .empty,
+    im_has_preedit: bool = false,
+    im_preedit_begin: i32 = 0,
+    im_preedit_end: i32 = 0,
+    im_delete: ?[2]u32 = null,
     /// The embedder's own clipboard selection, while `selection` names it
     /// (conn 0, source = own_gen); freed when a client replaces it.
     own_selection: ?OwnSelection = null,
@@ -1323,6 +1352,8 @@ pub const Compositor = struct {
         if (self.dmabuf) |d| self.gpa.free(d.table);
         if (self.own_selection) |*own| own.deinit(self.gpa);
         if (self.own_drag) |*own| own.deinit(self.gpa);
+        self.im_commit.deinit(self.gpa);
+        self.im_preedit.deinit(self.gpa);
     }
 
     /// The relay takes dmabufs (FEATURE linux_dmabuf, before any conn):
@@ -1452,6 +1483,13 @@ pub const Compositor = struct {
                 if (self.pointer_lock_fn) |f| f(self.ctx, conn_id, 0);
             }
             self.destroyConn(kv.value);
+        }
+        if (conn_id == self.im_conn) {
+            self.imGone();
+        } else if (conn_id == self.im_target and self.im_active) {
+            self.im_active = false;
+            self.positions_dirty = true;
+            self.imSend("deactivate");
         }
         if (self.selection) |sel| {
             if (sel.conn == conn_id) {
@@ -1706,7 +1744,7 @@ pub const Compositor = struct {
             const surface = conn.surfaces.get(id) orelse return false;
             if (!surface.on_output) return false;
             switch (surface.role) {
-                .toplevel, .popup, .dnd_icon => return true,
+                .toplevel, .popup, .dnd_icon, .im_popup => return true,
                 .cursor => return id == conn.cursor_surface,
                 .subsurface => id = surface.parent_id,
                 .none => return false,
@@ -1821,7 +1859,7 @@ pub const Compositor = struct {
                 self.latePointerEnter(conn_id, conn, id, entry.version);
             } else if (std.mem.eql(u8, msg.name, "get_keyboard")) {
                 if (!conn.keyboards.add(id, entry.version)) return self.seatObjectIgnored(conn_id, "wl_keyboard", id);
-                self.sendKeymap(conn_id, id, entry.version);
+                self.sendKeymap(conn_id, id, "wl_keyboard", entry.version);
                 self.lateKeyboardEnter(conn_id, conn, id);
             } else if (std.mem.eql(u8, msg.name, "get_touch")) {
                 // (no late downs: a point already down stays the other
@@ -2199,6 +2237,29 @@ pub const Compositor = struct {
             }
             // set_surrounding_text / set_text_change_cause / set_content_type
             // fall through: decoded, no state we act on.
+        } else if (std.mem.eql(u8, iface.name, "zwp_input_method_manager_v2") and std.mem.eql(u8, msg.name, "get_input_method")) {
+            // one per seat: a second is unavailable (inert from then on)
+            if (self.im_id != 0) {
+                self.sendEvent(conn_id, args[1].new_id, "zwp_input_method_v2", "unavailable", &.{});
+            } else {
+                self.im_conn = conn_id;
+                self.im_id = args[1].new_id;
+                self.im_active = false;
+                // a text input already active: served from now on
+                var it = self.conns.iterator();
+                while (it.next()) |kv| {
+                    if (self.textInputActive(kv.value_ptr.*)) self.imSync(kv.key_ptr.*, kv.value_ptr.*);
+                }
+            }
+        } else if (std.mem.eql(u8, iface.name, "zwp_input_method_v2")) {
+            if (conn_id == self.im_conn and header.object_id == self.im_id) try self.imRequest(conn_id, conn, msg.name, args);
+        } else if (std.mem.eql(u8, iface.name, "zwp_virtual_keyboard_v1")) {
+            if (std.mem.eql(u8, msg.name, "key")) {
+                self.virtualKey(args[0].uint, args[1].uint, args[2].uint);
+            } else if (std.mem.eql(u8, msg.name, "modifiers")) {
+                self.virtualModifiers(args[0].uint, args[1].uint, args[2].uint, args[3].uint);
+            }
+            // keymap: the seat's stays (the relay closed the fd)
         } else if (std.mem.eql(u8, iface.name, "zwp_linux_dmabuf_v1")) {
             if (std.mem.eql(u8, msg.name, "create_params")) {
                 try conn.dmabuf_params.put(self.gpa, args[0].new_id, .{});
@@ -2583,6 +2644,20 @@ pub const Compositor = struct {
                     conn.ti_pending_enable = false;
                     self.textInputNotify(conn_id, conn);
                 }
+            } else if (std.mem.eql(u8, iface.name, "zwp_input_method_v2")) {
+                if (conn_id == self.im_conn and header.object_id == self.im_id) self.imGone();
+            } else if (std.mem.eql(u8, iface.name, "zwp_input_method_keyboard_grab_v2")) {
+                if (conn_id == self.im_conn and header.object_id == self.im_grab_id) self.im_grab_id = 0;
+            } else if (std.mem.eql(u8, iface.name, "zwp_input_popup_surface_v2")) {
+                var it = conn.surfaces.iterator();
+                while (it.next()) |kv| {
+                    if (kv.value_ptr.role != .im_popup or kv.value_ptr.im_popup_id != header.object_id) continue;
+                    kv.value_ptr.role = .none;
+                    kv.value_ptr.im_popup_id = 0;
+                    self.positions_dirty = true;
+                    self.notifySurface(conn_id, kv.key_ptr.*, @intFromEnum(Role.none));
+                    break;
+                }
             } else if (std.mem.eql(u8, iface.name, "zxdg_toplevel_decoration_v1")) {
                 // client-side again at the next commit (setDecorated there)
                 if (surfaceByDecorationId(conn, header.object_id)) |surface| {
@@ -2649,7 +2724,7 @@ pub const Compositor = struct {
                 surface.size_serial = null;
                 surface.size_acked = false;
             },
-            .subsurface, .popup => {},
+            .subsurface, .popup, .im_popup => {},
             else => return,
         }
         // off screen: its touch points (and its subsurfaces') end
@@ -3906,15 +3981,16 @@ pub const Compositor = struct {
 
     /// wl_keyboard.keymap needs an fd; emit via the FDMSG path (each
     /// keyboard its own: the relay makes a memfd per FDMSG). Followed by
-    /// repeat_info for v4+ keyboards.
-    fn sendKeymap(self: *Compositor, conn_id: u32, keyboard_id: u32, version: u32) void {
+    /// repeat_info for v4+ keyboards. An input method's keyboard grab gets
+    /// the same two events (iface_name; version 4 then, for repeat_info).
+    fn sendKeymap(self: *Compositor, conn_id: u32, keyboard_id: u32, comptime iface_name: []const u8, version: u32) void {
         const fdmsg_fn = self.fdmsg_fn orelse {
             self.logf("no fdmsg transport; keyboard will not get a keymap", .{});
             return;
         };
         // format 1 = xkb_v1; size includes the terminating NUL the server appends
         var buf: [64]u8 = undefined;
-        const iface = comptime protocol.find("wl_keyboard").?;
+        const iface = comptime protocol.find(iface_name).?;
         const opcode = comptime iface.eventIndex("keymap").?;
         const msg = wire.encodeMessage(&buf, keyboard_id, opcode, &.{
             .{ .uint = 1 },
@@ -3923,7 +3999,7 @@ pub const Compositor = struct {
         });
         fdmsg_fn(self.ctx, conn_id, 2, msg, keymap_text); // kind 2 = keymap
         if (version >= 4) {
-            self.sendEvent(conn_id, keyboard_id, "wl_keyboard", "repeat_info", &.{
+            self.sendEvent(conn_id, keyboard_id, iface_name, "repeat_info", &.{
                 .{ .int = 25 }, .{ .int = 400 },
             });
         }
@@ -5697,6 +5773,7 @@ pub const Compositor = struct {
 
     /// Tell the embedder whether composition should route to this conn now.
     fn textInputNotify(self: *Compositor, conn_id: u32, conn: *Conn) void {
+        self.imSync(conn_id, conn);
         const f = self.text_input_fn orelse return;
         const active = conn.text_input_id != 0 and conn.ti_focus_surface != 0 and conn.ti_enabled;
         const c = conn.ti_cursor;
@@ -5729,6 +5806,159 @@ pub const Compositor = struct {
         return conn.text_input_id != 0 and conn.ti_focus_surface != 0 and conn.ti_enabled;
     }
 
+    // ------------------------------------------------------------------
+    // input method v2: a guest input method (Fcitx5) serves the active
+    // text input in place of the browser's composition
+    // ------------------------------------------------------------------
+
+    /// An argless zwp_input_method_v2 event, then done.
+    fn imSend(self: *Compositor, comptime event: []const u8) void {
+        if (self.im_id == 0) return;
+        self.sendEvent(self.im_conn, self.im_id, "zwp_input_method_v2", event, &.{});
+        self.sendEvent(self.im_conn, self.im_id, "zwp_input_method_v2", "done", &.{});
+    }
+
+    /// The input method follows a text input's state (its commit, enter,
+    /// leave, going): activate when it becomes the active one, deactivate
+    /// when it stops being; its popups move to the caret either way.
+    fn imSync(self: *Compositor, conn_id: u32, conn: *Conn) void {
+        if (self.im_id == 0 or conn_id == self.im_conn) return;
+        if (self.textInputActive(conn)) {
+            const retarget = self.im_target != conn_id;
+            if (!self.im_active or retarget) {
+                self.im_target = conn_id;
+                self.im_active = true;
+                self.positions_dirty = true; // the embedder shows the popups (wland_im_target_*)
+                self.imSend("activate");
+            }
+            self.imPlacePopups(retarget);
+        } else if (self.im_active and self.im_target == conn_id) {
+            self.im_active = false;
+            self.positions_dirty = true; // and hides them
+            self.imSend("deactivate");
+        }
+    }
+
+    /// The method's popups under the caret of the text input it serves
+    /// (x/y from that window's root, which the embedder parents them to),
+    /// each told where the caret is from its own origin: just above it.
+    fn imPlacePopups(self: *Compositor, retarget: bool) void {
+        const im = self.conns.get(self.im_conn) orelse return;
+        const t = self.conns.get(self.im_target) orelse return;
+        const c = t.ti_cursor;
+        const at = self.surfaceAbs(self.im_target, t.ti_focus_surface);
+        const x = at.x +| c.x;
+        const y = at.y +| c.y +| c.h;
+        var it = im.surfaces.iterator();
+        while (it.next()) |kv| {
+            const s = kv.value_ptr;
+            if (s.role != .im_popup) continue;
+            if (s.x != x or s.y != y) {
+                s.x = x;
+                s.y = y;
+                self.positions_dirty = true;
+            }
+            // the embedder reads the target again (wland_im_target_*)
+            if (retarget) self.notifySurface(self.im_conn, kv.key_ptr.*, @intFromEnum(Role.im_popup));
+            self.sendEvent(self.im_conn, s.im_popup_id, "zwp_input_popup_surface_v2", "text_input_rectangle", &.{
+                .{ .int = 0 }, .{ .int = -c.h }, .{ .int = c.w }, .{ .int = c.h },
+            });
+        }
+    }
+
+    /// The input method went (destroyed, its conn closed): the text input
+    /// is the browser's again. Its popups and grab are inert.
+    fn imGone(self: *Compositor) void {
+        self.im_conn = 0;
+        self.im_id = 0;
+        self.im_grab_id = 0;
+        self.im_active = false;
+        self.im_target = 0;
+        self.positions_dirty = true;
+        self.imClearPending();
+    }
+
+    fn imClearPending(self: *Compositor) void {
+        self.im_commit.clearRetainingCapacity();
+        self.im_preedit.clearRetainingCapacity();
+        self.im_has_commit = false;
+        self.im_has_preedit = false;
+        self.im_delete = null;
+    }
+
+    /// The live input method's requests.
+    fn imRequest(self: *Compositor, conn_id: u32, conn: *Conn, name: []const u8, args: []const wire.Value) !void {
+        if (std.mem.eql(u8, name, "commit_string")) {
+            self.im_commit.clearRetainingCapacity();
+            try self.im_commit.appendSlice(self.gpa, args[0].string orelse "");
+            self.im_has_commit = true;
+        } else if (std.mem.eql(u8, name, "set_preedit_string")) {
+            self.im_preedit.clearRetainingCapacity();
+            try self.im_preedit.appendSlice(self.gpa, args[0].string orelse "");
+            self.im_has_preedit = true;
+            self.im_preedit_begin = args[1].int;
+            self.im_preedit_end = args[2].int;
+        } else if (std.mem.eql(u8, name, "delete_surrounding_text")) {
+            self.im_delete = .{ args[0].uint, args[1].uint };
+        } else if (std.mem.eql(u8, name, "commit")) {
+            // the method's serial is not checked: one seat, state sent in order
+            defer self.imClearPending();
+            const t = self.conns.get(self.im_target) orelse return;
+            if (!self.im_active or !self.textInputActive(t)) return;
+            if (self.im_delete) |d| self.sendEvent(self.im_target, t.text_input_id, "zwp_text_input_v3", "delete_surrounding_text", &.{ .{ .uint = d[0] }, .{ .uint = d[1] } });
+            if (self.im_has_commit) self.sendEvent(self.im_target, t.text_input_id, "zwp_text_input_v3", "commit_string", &.{.{ .string = clampUtf8(self.im_commit.items) }});
+            if (self.im_has_preedit) self.sendEvent(self.im_target, t.text_input_id, "zwp_text_input_v3", "preedit_string", &.{
+                .{ .string = clampUtf8(self.im_preedit.items) }, .{ .int = self.im_preedit_begin }, .{ .int = self.im_preedit_end },
+            });
+            self.sendEvent(self.im_target, t.text_input_id, "zwp_text_input_v3", "done", &.{.{ .uint = t.ti_serial }});
+        } else if (std.mem.eql(u8, name, "get_input_popup_surface")) {
+            const surface = conn.surfaces.getPtr(args[1].object) orelse return;
+            if (surface.role != .none) return; // spec: role error; left alone here
+            surface.role = .im_popup;
+            surface.im_popup_id = args[0].new_id;
+            self.positions_dirty = true;
+            self.notifySurface(conn_id, args[1].object, @intFromEnum(Role.im_popup));
+            if (self.im_active) self.imPlacePopups(false);
+        } else if (std.mem.eql(u8, name, "grab_keyboard")) {
+            self.im_grab_id = args[0].new_id;
+            self.sendKeymap(conn_id, args[0].new_id, "zwp_input_method_keyboard_grab_v2", 4);
+        }
+    }
+
+    /// The grab takes the keys of the text input's client while the
+    /// method serves it.
+    fn imGrabs(self: *Compositor, conn_id: u32) bool {
+        return self.im_grab_id != 0 and self.im_active and self.im_target == conn_id;
+    }
+
+    /// The client the virtual keyboard types into: the one the method
+    /// serves, else the latest to get input — while it holds keyboard focus.
+    fn virtualTarget(self: *Compositor) ?struct { id: u32, conn: *Conn } {
+        for ([_]u32{ self.im_target, self.last_input_conn }) |id| {
+            if (id == 0 or id == self.im_conn) continue;
+            const c = self.conns.get(id) orelse continue;
+            if (c.keyboard_focus != 0) return .{ .id = id, .conn = c };
+        }
+        return null;
+    }
+
+    fn virtualKey(self: *Compositor, time_ms: u32, key: u32, state: u32) void {
+        const t = self.virtualTarget() orelse return;
+        const serial = nextSerial(t.conn);
+        noteInputSerial(t.conn, serial);
+        self.seatEvent(t.id, &t.conn.keyboards, "wl_keyboard", "key", &.{
+            .{ .uint = serial }, .{ .uint = time_ms }, .{ .uint = key }, .{ .uint = state },
+        }, 1);
+    }
+
+    fn virtualModifiers(self: *Compositor, depressed: u32, latched: u32, locked: u32, group: u32) void {
+        const t = self.virtualTarget() orelse return;
+        if (t.conn.keyboards.len == 0) return;
+        self.seatEvent(t.id, &t.conn.keyboards, "wl_keyboard", "modifiers", &.{
+            .{ .uint = nextSerial(t.conn) }, .{ .uint = depressed }, .{ .uint = latched }, .{ .uint = locked }, .{ .uint = group },
+        }, 1);
+    }
+
     /// Composition strings are tiny, but sendEvent encodes into a fixed 1024B
     /// buffer with no bounds check — clamp to a safe UTF-8 boundary so a
     /// pathological source can't overrun it.
@@ -5742,14 +5972,25 @@ pub const Compositor = struct {
 
     pub fn keyboardKey(self: *Compositor, conn_id: u32, time_ms: u32, evdev_key: u32, pressed: bool) void {
         const conn = self.conns.get(conn_id) orelse return;
-        const serial = nextSerial(conn);
-        noteInputSerial(conn, serial);
         self.last_input_conn = conn_id;
-        // one serial for every wl_keyboard
-        self.seatEvent(conn_id, &conn.keyboards, "wl_keyboard", "key", &.{
-            .{ .uint = serial },    .{ .uint = time_ms },
-            .{ .uint = evdev_key }, .{ .uint = if (pressed) 1 else 0 },
-        }, 1);
+        // an input method serving this client takes its keys (and hands
+        // back the ones it does not want on its virtual keyboard)
+        const grabbed = self.imGrabs(conn_id);
+        const im = if (grabbed) self.conns.get(self.im_conn) else null;
+        if (im) |m| {
+            self.sendEvent(self.im_conn, self.im_grab_id, "zwp_input_method_keyboard_grab_v2", "key", &.{
+                .{ .uint = nextSerial(m) }, .{ .uint = time_ms },
+                .{ .uint = evdev_key },     .{ .uint = if (pressed) 1 else 0 },
+            });
+        } else {
+            const serial = nextSerial(conn);
+            noteInputSerial(conn, serial);
+            // one serial for every wl_keyboard
+            self.seatEvent(conn_id, &conn.keyboards, "wl_keyboard", "key", &.{
+                .{ .uint = serial },    .{ .uint = time_ms },
+                .{ .uint = evdev_key }, .{ .uint = if (pressed) 1 else 0 },
+            }, 1);
+        }
         // modifier bookkeeping (with no wl_keyboard too: the lock keys are
         // the seat's, and a keyboard made later is told the state)
         const mod: u32 = switch (evdev_key) {
@@ -5768,7 +6009,12 @@ pub const Compositor = struct {
             self.mods_locked ^= if (evdev_key == key_capslock) mod_lock else mod_num;
             changed = true;
         }
-        if (changed) self.sendModifiers(conn_id, conn);
+        if (!changed) return;
+        if (im) |m| {
+            self.sendEvent(self.im_conn, self.im_grab_id, "zwp_input_method_keyboard_grab_v2", "modifiers", &.{
+                .{ .uint = nextSerial(m) }, .{ .uint = conn.mods_depressed }, .{ .uint = 0 }, .{ .uint = self.mods_locked }, .{ .uint = 0 },
+            });
+        } else self.sendModifiers(conn_id, conn);
     }
 
     /// The browser's lock state (getModifierState): Caps Lock and NumLock
@@ -7186,6 +7432,111 @@ test "text-input-v3: enter/leave follows focus, enable/commit serial, preedit/co
     try comp.onWire(1, wire.encodeMessage(&buf, 8, 0, &.{})); // wl_surface.destroy
     try std.testing.expect(findEv(&sink, 11, op_leave) == null); // silent, not a protocol error
     try std.testing.expectEqual(@as(u32, 0), sink.ti_active);
+}
+
+test "input-method-v2: activated by the active text input, grab takes its keys, commit/preedit reach it, popup under the caret, virtual keyboard types into it, one per seat" {
+    var sink: TestSink = undefined;
+    var comp = testSetup(&sink);
+    comp.fdmsg_fn = TestSink.fdmsg;
+    defer comp.deinit();
+    defer sink.events.deinit(sink.gpa);
+
+    const im_iface = comptime protocol.find("zwp_input_method_v2").?;
+    const ti_iface = comptime protocol.find("zwp_text_input_v3").?;
+    const grab_iface = comptime protocol.find("zwp_input_method_keyboard_grab_v2").?;
+    const findEv = struct {
+        fn f(s: *TestSink, conn: u32, obj: u32, opcode: u16) ?usize {
+            for (s.events.items, 0..) |ev, i| if (ev.conn_id == conn and ev.object_id == obj and ev.opcode == opcode) return i;
+            return null;
+        }
+    }.f;
+    var buf: [256]u8 = undefined;
+    var vals: [wire.max_args]wire.Value = undefined;
+
+    // the app (conn 1): toplevel 8, keyboard 7, text input 11, focused
+    try comp.connOpen(1);
+    try comp.onWire(1, wire.encodeMessage(&buf, 1, 1, &.{.{ .new_id = 2 }}));
+    try comp.onWire(1, wire.encodeMessage(&buf, 2, 0, &.{ .{ .uint = 1 }, .{ .new_id_dynamic = .{ .interface = "wl_compositor", .version = 4, .id = 3 } } }));
+    try comp.onWire(1, wire.encodeMessage(&buf, 2, 0, &.{ .{ .uint = 6 }, .{ .new_id_dynamic = .{ .interface = "xdg_wm_base", .version = 1, .id = 4 } } }));
+    try comp.onWire(1, wire.encodeMessage(&buf, 2, 0, &.{ .{ .uint = 4 }, .{ .new_id_dynamic = .{ .interface = "wl_seat", .version = 5, .id = 5 } } }));
+    try comp.onWire(1, wire.encodeMessage(&buf, 2, 0, &.{ .{ .uint = 12 }, .{ .new_id_dynamic = .{ .interface = "zwp_text_input_manager_v3", .version = 1, .id = 6 } } }));
+    try comp.onWire(1, wire.encodeMessage(&buf, 5, 1, &.{.{ .new_id = 7 }}));
+    try comp.onWire(1, wire.encodeMessage(&buf, 3, 0, &.{.{ .new_id = 8 }}));
+    try comp.onWire(1, wire.encodeMessage(&buf, 4, 2, &.{ .{ .new_id = 9 }, .{ .object = 8 } }));
+    try comp.onWire(1, wire.encodeMessage(&buf, 9, 1, &.{.{ .new_id = 10 }}));
+    comp.keyboardEnter(1, 8);
+    try comp.onWire(1, wire.encodeMessage(&buf, 6, 1, &.{ .{ .new_id = 11 }, .{ .object = 5 } }));
+
+    // the input method (conn 2): surface 6 as its popup 8, grab 9, virtual keyboard 11
+    try comp.connOpen(2);
+    try comp.onWire(2, wire.encodeMessage(&buf, 1, 1, &.{.{ .new_id = 2 }}));
+    try comp.onWire(2, wire.encodeMessage(&buf, 2, 0, &.{ .{ .uint = 1 }, .{ .new_id_dynamic = .{ .interface = "wl_compositor", .version = 4, .id = 3 } } }));
+    try comp.onWire(2, wire.encodeMessage(&buf, 2, 0, &.{ .{ .uint = 4 }, .{ .new_id_dynamic = .{ .interface = "wl_seat", .version = 5, .id = 4 } } }));
+    try comp.onWire(2, wire.encodeMessage(&buf, 2, 0, &.{ .{ .uint = 19 }, .{ .new_id_dynamic = .{ .interface = "zwp_input_method_manager_v2", .version = 1, .id = 5 } } }));
+    try comp.onWire(2, wire.encodeMessage(&buf, 3, 0, &.{.{ .new_id = 6 }}));
+    try comp.onWire(2, wire.encodeMessage(&buf, 5, 0, &.{ .{ .object = 4 }, .{ .new_id = 7 } })); // get_input_method
+    try comp.onWire(2, wire.encodeMessage(&buf, 7, comptime im_iface.requestIndex("get_input_popup_surface").?, &.{ .{ .new_id = 8 }, .{ .object = 6 } }));
+    try std.testing.expectEqual(Role.im_popup, comp.surfaceRole(2, 6));
+    try comp.onWire(2, wire.encodeMessage(&buf, 7, comptime im_iface.requestIndex("grab_keyboard").?, &.{.{ .new_id = 9 }}));
+    try std.testing.expectEqual(@as(u32, 2), sink.fdmsg_conn); // the grab's keymap
+    try std.testing.expectEqual(@as(u32, 2), sink.fdmsg_kind);
+
+    // enable + caret + commit → activate, done; the popup goes under the caret
+    sink.events.clearRetainingCapacity();
+    try comp.onWire(1, wire.encodeMessage(&buf, 11, 1, &.{})); // enable
+    try comp.onWire(1, wire.encodeMessage(&buf, 11, 6, &.{ .{ .int = 10 }, .{ .int = 20 }, .{ .int = 2 }, .{ .int = 16 } }));
+    try comp.onWire(1, wire.encodeMessage(&buf, 11, 7, &.{})); // commit
+    try std.testing.expect(findEv(&sink, 2, 7, comptime im_iface.eventIndex("activate").?).? < findEv(&sink, 2, 7, comptime im_iface.eventIndex("done").?).?);
+    const rect_i = findEv(&sink, 2, 8, 0).?; // text_input_rectangle
+    const rect = try wire.decodeArgs(sink.events.items[rect_i].bytes[wire.header_size..sink.events.items[rect_i].len], &.{ .int, .int, .int, .int }, &vals);
+    try std.testing.expectEqual(@as(i32, -16), rect[1].int);
+    try std.testing.expectEqual(@as(i32, 10), comp.surfaceAbs(2, 6).x);
+    try std.testing.expectEqual(@as(i32, 36), comp.surfaceAbs(2, 6).y);
+
+    // a key goes to the grab, not the app
+    sink.events.clearRetainingCapacity();
+    comp.keyboardKey(1, 5, 30, true);
+    try std.testing.expect(findEv(&sink, 2, 9, comptime grab_iface.eventIndex("key").?) != null);
+    try std.testing.expect(findEv(&sink, 1, 7, 3) == null); // no wl_keyboard.key
+
+    // preedit, then a commit string: each reaches the text input at the method's commit, done echoes its serial
+    sink.events.clearRetainingCapacity();
+    try comp.onWire(2, wire.encodeMessage(&buf, 7, comptime im_iface.requestIndex("set_preedit_string").?, &.{ .{ .string = "ㄋ" }, .{ .int = 0 }, .{ .int = 3 } }));
+    try std.testing.expect(findEv(&sink, 1, 11, comptime ti_iface.eventIndex("preedit_string").?) == null);
+    try comp.onWire(2, wire.encodeMessage(&buf, 7, comptime im_iface.requestIndex("commit").?, &.{.{ .uint = 1 }}));
+    try std.testing.expect(findEv(&sink, 1, 11, comptime ti_iface.eventIndex("preedit_string").?).? < findEv(&sink, 1, 11, comptime ti_iface.eventIndex("done").?).?);
+    sink.events.clearRetainingCapacity();
+    try comp.onWire(2, wire.encodeMessage(&buf, 7, comptime im_iface.requestIndex("commit_string").?, &.{.{ .string = "你" }}));
+    try comp.onWire(2, wire.encodeMessage(&buf, 7, comptime im_iface.requestIndex("commit").?, &.{.{ .uint = 2 }}));
+    const cs = findEv(&sink, 1, 11, comptime ti_iface.eventIndex("commit_string").?).?;
+    try std.testing.expectEqualStrings("你", (try wire.decodeArgs(sink.events.items[cs].bytes[wire.header_size..sink.events.items[cs].len], &.{.string}, &vals))[0].string.?);
+    try std.testing.expect(findEv(&sink, 1, 11, comptime ti_iface.eventIndex("preedit_string").?) == null); // cleared by the bare done
+
+    // the virtual keyboard types into the app
+    try comp.onWire(2, wire.encodeMessage(&buf, 2, 0, &.{ .{ .uint = 20 }, .{ .new_id_dynamic = .{ .interface = "zwp_virtual_keyboard_manager_v1", .version = 1, .id = 10 } } }));
+    try comp.onWire(2, wire.encodeMessage(&buf, 10, 0, &.{ .{ .object = 4 }, .{ .new_id = 11 } }));
+    sink.events.clearRetainingCapacity();
+    try comp.onWire(2, wire.encodeMessage(&buf, 11, 1, &.{ .{ .uint = 5 }, .{ .uint = 30 }, .{ .uint = 1 } })); // key
+    try std.testing.expect(findEv(&sink, 1, 7, 3) != null);
+
+    // one per seat
+    sink.events.clearRetainingCapacity();
+    try comp.onWire(2, wire.encodeMessage(&buf, 5, 0, &.{ .{ .object = 4 }, .{ .new_id = 12 } }));
+    try std.testing.expect(findEv(&sink, 2, 12, comptime im_iface.eventIndex("unavailable").?) != null);
+
+    // disable + commit → deactivate; keys are the app's again
+    sink.events.clearRetainingCapacity();
+    try comp.onWire(1, wire.encodeMessage(&buf, 11, 2, &.{})); // disable
+    try comp.onWire(1, wire.encodeMessage(&buf, 11, 7, &.{}));
+    try std.testing.expect(findEv(&sink, 2, 7, comptime im_iface.eventIndex("deactivate").?) != null);
+    sink.events.clearRetainingCapacity();
+    comp.keyboardKey(1, 6, 30, false);
+    try std.testing.expect(findEv(&sink, 1, 7, 3) != null);
+    try std.testing.expect(findEv(&sink, 2, 9, comptime grab_iface.eventIndex("key").?) == null);
+
+    // the method's conn closing hands the text input back
+    comp.connClose(2);
+    try std.testing.expectEqual(@as(u32, 0), comp.im_id);
 }
 
 test "wp_viewporter: destination/source double-buffering + protocol errors" {

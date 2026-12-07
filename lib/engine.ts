@@ -71,8 +71,8 @@ export type { ByteStream, StreamSource } from './link-stream.ts';
 // window for that reason.)
 
 /** Surface role: 0 none (unmapped), 1 toplevel, 2 subsurface, 3 cursor
- *  image, 4 popup, 5 dnd icon (the ROLE_* constants). */
-export type Role = 0 | 1 | 2 | 3 | 4 | 5;
+ *  image, 4 popup, 5 dnd icon, 6 input method popup (the ROLE_* constants). */
+export type Role = 0 | 1 | 2 | 3 | 4 | 5 | 6;
 /** Role values (SurfaceEvent.role, CommitEvent.role). */
 export const ROLE_NONE = 0;
 export const ROLE_TOPLEVEL = 1;
@@ -80,6 +80,13 @@ export const ROLE_SUBSURFACE = 2;
 export const ROLE_CURSOR = 3;
 export const ROLE_POPUP = 4;
 export const ROLE_DND_ICON = 5;
+/** A guest input method's candidate popup: it belongs to the method's conn
+ *  but sits in another client's window (the events' `target`), x/y from
+ *  that window's root origin. */
+export const ROLE_IM_POPUP = 6;
+
+/** Where an input method popup goes: the window of the text input it serves. */
+export interface ImTarget { conn: number; root: number }
 
 /** Window edges, bits of a mask: ResizeEvent.edges, Engine.setTiled's
  *  `edges`, ConfigureEvent.tiled. */
@@ -737,6 +744,8 @@ export interface SurfaceEvent {
   parent?: number;
   /** See CommitEvent.z. */
   z?: number;
+  /** ROLE_IM_POPUP: the window it goes in (null: none, hidden). */
+  target?: ImTarget | null;
 }
 
 /** Pixel formats a commit can carry ('gpu': none — the content is
@@ -784,6 +793,8 @@ export interface CommitEvent {
    *  popup's reposition): then a 'position' event says so. */
   x: number;
   y: number;
+  /** ROLE_IM_POPUP: the window x/y count from (null: none, hidden). */
+  target?: ImTarget | null;
   /** The window (`root`, a toplevel) is maximized / fullscreen /
    *  minimized as of this commit (see the 'maximize', 'fullscreen' and
    *  'minimize' events). Carried by every commit because an app can map in
@@ -848,7 +859,7 @@ export interface DestroyEvent { type: 'destroy'; conn: number; surface: number }
  *  set_position), or its parent's commit applied a place_above /
  *  place_below. `x`/`y`/`z` as CommitEvent's: from the root's origin, the
  *  place among its siblings (absent: unchanged). */
-export interface PositionEvent { type: 'position'; conn: number; surface: number; x: number; y: number; z?: number }
+export interface PositionEvent { type: 'position'; conn: number; surface: number; x: number; y: number; z?: number; target?: ImTarget | null }
 /** The app hung up; drop everything for this conn. */
 export interface DisconnectEvent { type: 'disconnect'; conn: number }
 /** The clipboard selection changed: an app set or cleared it, its source or
@@ -1191,7 +1202,13 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
   // have moved or restacked one (the core's positions-dirty flag: a
   // set_position, a parent's commit, a popup's reposition, …) their
   // positions are read again (reposition)
-  const placed = new Map<string, { conn: number; surface: number; x: number; y: number; z: number }>();
+  const placed = new Map<string, { conn: number; surface: number; x: number; y: number; z: number; target?: ImTarget | null }>();
+  // an input method popup's window, from the core (one input method per seat)
+  const imTarget = (): ImTarget | null => {
+    const conn = ex.wland_im_target_conn() >>> 0;
+    return conn ? { conn, root: ex.wland_im_target_root() >>> 0 } : null;
+  };
+  const sameTarget = (a?: ImTarget | null, b?: ImTarget | null) => a?.conn === b?.conn && a?.root === b?.root;
   const wantRgba = !!options.rgba;
 
   const dec = new TextDecoder();
@@ -1375,10 +1392,14 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
           placed.delete(`${conn}:${surface}`);
           emit({ type: 'destroy', conn, surface });
         } else {
-          if (value !== ROLE_SUBSURFACE && value !== ROLE_POPUP) placed.delete(`${conn}:${surface}`);
+          if (value !== ROLE_SUBSURFACE && value !== ROLE_POPUP && value !== ROLE_IM_POPUP) placed.delete(`${conn}:${surface}`);
           const root = ex.wland_surface_root(conn, surface);
+          const target = value === ROLE_IM_POPUP ? imTarget() : undefined;
+          const p = placed.get(`${conn}:${surface}`);
+          if (p && target !== undefined) p.target = target;
           emit({ type: 'surface', conn, surface, role: value as Role, root,
-                 parent: ex.wland_surface_parent(conn, surface) >>> 0, z: ex.wland_surface_z(conn, surface) });
+                 parent: ex.wland_surface_parent(conn, surface) >>> 0, z: ex.wland_surface_z(conn, surface),
+                 ...(target !== undefined && { target }) });
         }
       },
       js_cursor_shape: (conn, shape) =>
@@ -1519,7 +1540,8 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
     const role = ex.wland_surface_role(conn, surface) as Role;
     const x = ex.wland_surface_abs_x(conn, surface), y = ex.wland_surface_abs_y(conn, surface);
     const z = ex.wland_surface_z(conn, surface);
-    if (role === ROLE_SUBSURFACE || role === ROLE_POPUP) placed.set(`${conn}:${surface}`, { conn, surface, x, y, z });
+    const target = role === ROLE_IM_POPUP ? imTarget() : undefined;
+    if (role === ROLE_SUBSURFACE || role === ROLE_POPUP || role === ROLE_IM_POPUP) placed.set(`${conn}:${surface}`, { conn, surface, x, y, z, target });
     else placed.delete(`${conn}:${surface}`);
     emit({
       type: 'commit', conn, surface,
@@ -1530,6 +1552,7 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
       geometry: { x: g[0], y: g[1], width: g[2], height: g[3] },
       x,
       y,
+      ...(target !== undefined && { target }),
       maximized: (state & 1) !== 0,
       fullscreen: (state & 2) !== 0,
       minimized: (state & 4) !== 0,
@@ -1550,11 +1573,13 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
       const at = ex.wland_surface_place(p.conn, p.surface);
       if (!place || place.buffer !== ex.memory.buffer) place = new Int32Array(ex.memory.buffer, at, 3);
       const x = place[0], y = place[1], z = place[2];
-      if (x === p.x && y === p.y && z === p.z) continue;
+      const target = p.target !== undefined ? imTarget() : undefined;
+      if (x === p.x && y === p.y && z === p.z && sameTarget(target, p.target)) continue;
       p.x = x;
       p.y = y;
       p.z = z;
-      emit({ type: 'position', conn: p.conn, surface: p.surface, x, y, z });
+      p.target = target;
+      emit({ type: 'position', conn: p.conn, surface: p.surface, x, y, z, ...(target !== undefined && { target }) });
     }
   }
 
