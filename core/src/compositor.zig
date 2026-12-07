@@ -1222,6 +1222,9 @@ pub const Compositor = struct {
     im_preedit_begin: i32 = 0,
     im_preedit_end: i32 = 0,
     im_delete: ?[2]u32 = null,
+    /// The target's caret when the method's preedit began (null: no
+    /// preedit): the popups stay there while the preedit grows.
+    im_start: ?TextCursorRect = null,
     /// The embedder's own clipboard selection, while `selection` names it
     /// (conn 0, source = own_gen); freed when a client replaces it.
     own_selection: ?OwnSelection = null,
@@ -5828,6 +5831,7 @@ pub const Compositor = struct {
             if (!self.im_active or retarget) {
                 self.im_target = conn_id;
                 self.im_active = true;
+                self.im_start = null;
                 self.positions_dirty = true; // the embedder shows the popups (wland_im_target_*)
                 self.imSend("activate");
             }
@@ -5848,15 +5852,21 @@ pub const Compositor = struct {
         return .{ .conn = self.im_target, .root = self.surfaceRoot(self.im_target, t.ti_focus_surface) };
     }
 
+    /// Room a popup gets left of the caret, so a method can start its
+    /// frame before the text (Project Key's candidates sit 16 px in).
+    const im_popup_slack = 32;
+
     /// The method's popups under the caret of the text input it serves
     /// (x/y from that window's root, which the embedder parents them to),
-    /// each told where the caret is from its own origin: just above it.
+    /// im_popup_slack to its left, each told where the caret is from its
+    /// own origin: just above it, that far in. While a preedit grows on the
+    /// caret's line, the caret is where it began.
     fn imPlacePopups(self: *Compositor, retarget: bool) void {
         const im = self.conns.get(self.im_conn) orelse return;
         const t = self.conns.get(self.im_target) orelse return;
-        const c = t.ti_cursor;
+        const c = if (self.im_start) |s| (if (s.y == t.ti_cursor.y and s.x <= t.ti_cursor.x) s else t.ti_cursor) else t.ti_cursor;
         const at = self.surfaceAbs(self.im_target, t.ti_focus_surface);
-        const x = at.x +| c.x;
+        const x = at.x +| c.x -| im_popup_slack;
         const y = at.y +| c.y +| c.h;
         var it = im.surfaces.iterator();
         while (it.next()) |kv| {
@@ -5870,7 +5880,7 @@ pub const Compositor = struct {
             // the embedder reads the target again (wland_im_target_*)
             if (retarget) self.notifySurface(self.im_conn, kv.key_ptr.*, @intFromEnum(Role.im_popup));
             self.sendEvent(self.im_conn, s.im_popup_id, "zwp_input_popup_surface_v2", "text_input_rectangle", &.{
-                .{ .int = 0 }, .{ .int = -c.h }, .{ .int = c.w }, .{ .int = c.h },
+                .{ .int = im_popup_slack }, .{ .int = -c.h }, .{ .int = c.w }, .{ .int = c.h },
             });
         }
     }
@@ -5883,6 +5893,7 @@ pub const Compositor = struct {
         self.im_grab_id = 0;
         self.im_active = false;
         self.im_target = 0;
+        self.im_start = null;
         self.positions_dirty = true;
         self.imClearPending();
     }
@@ -5920,6 +5931,12 @@ pub const Compositor = struct {
                 .{ .string = clampUtf8(self.im_preedit.items) }, .{ .int = self.im_preedit_begin }, .{ .int = self.im_preedit_end },
             });
             self.sendEvent(self.im_target, t.text_input_id, "zwp_text_input_v3", "done", &.{.{ .uint = t.ti_serial }});
+            // The app has not drawn a new preedit yet: its caret is where it begins.
+            if (!self.im_has_preedit or self.im_preedit.items.len == 0) {
+                self.im_start = null;
+            } else if (self.im_start == null) {
+                self.im_start = t.ti_cursor;
+            }
         } else if (std.mem.eql(u8, name, "get_input_popup_surface")) {
             const surface = conn.surfaces.getPtr(args[1].object) orelse return;
             if (surface.role != .none) return; // spec: role error; left alone here
@@ -7498,8 +7515,9 @@ test "input-method-v2: activated by the active text input, grab takes its keys, 
     try std.testing.expect(findEv(&sink, 2, 7, comptime im_iface.eventIndex("activate").?).? < findEv(&sink, 2, 7, comptime im_iface.eventIndex("done").?).?);
     const rect_i = findEv(&sink, 2, 8, 0).?; // text_input_rectangle
     const rect = try wire.decodeArgs(sink.events.items[rect_i].bytes[wire.header_size..sink.events.items[rect_i].len], &.{ .int, .int, .int, .int }, &vals);
+    try std.testing.expectEqual(@as(i32, 32), rect[0].int); // im_popup_slack in
     try std.testing.expectEqual(@as(i32, -16), rect[1].int);
-    try std.testing.expectEqual(@as(i32, 10), comp.surfaceAbs(2, 6).x);
+    try std.testing.expectEqual(@as(i32, 10 - 32), comp.surfaceAbs(2, 6).x);
     try std.testing.expectEqual(@as(i32, 36), comp.surfaceAbs(2, 6).y);
     // the popups' window: the app's toplevel
     try std.testing.expectEqual(@as(u32, 1), comp.imTargetWindow().conn);
@@ -7517,9 +7535,17 @@ test "input-method-v2: activated by the active text input, grab takes its keys, 
     try std.testing.expect(findEv(&sink, 1, 11, comptime ti_iface.eventIndex("preedit_string").?) == null);
     try comp.onWire(2, wire.encodeMessage(&buf, 7, comptime im_iface.requestIndex("commit").?, &.{.{ .uint = 1 }}));
     try std.testing.expect(findEv(&sink, 1, 11, comptime ti_iface.eventIndex("preedit_string").?).? < findEv(&sink, 1, 11, comptime ti_iface.eventIndex("done").?).?);
+    // the app draws the preedit, its caret moves right: the popup stays where the preedit began
+    try comp.onWire(1, wire.encodeMessage(&buf, 11, 6, &.{ .{ .int = 30 }, .{ .int = 20 }, .{ .int = 2 }, .{ .int = 16 } }));
+    try comp.onWire(1, wire.encodeMessage(&buf, 11, 7, &.{}));
+    try std.testing.expectEqual(@as(i32, 10 - 32), comp.surfaceAbs(2, 6).x);
     sink.events.clearRetainingCapacity();
     try comp.onWire(2, wire.encodeMessage(&buf, 7, comptime im_iface.requestIndex("commit_string").?, &.{.{ .string = "你" }}));
     try comp.onWire(2, wire.encodeMessage(&buf, 7, comptime im_iface.requestIndex("commit").?, &.{.{ .uint = 2 }}));
+    // no preedit: the popup follows the caret again
+    try comp.onWire(1, wire.encodeMessage(&buf, 11, 6, &.{ .{ .int = 40 }, .{ .int = 20 }, .{ .int = 2 }, .{ .int = 16 } }));
+    try comp.onWire(1, wire.encodeMessage(&buf, 11, 7, &.{}));
+    try std.testing.expectEqual(@as(i32, 40 - 32), comp.surfaceAbs(2, 6).x);
     const cs = findEv(&sink, 1, 11, comptime ti_iface.eventIndex("commit_string").?).?;
     try std.testing.expectEqualStrings("你", (try wire.decodeArgs(sink.events.items[cs].bytes[wire.header_size..sink.events.items[cs].len], &.{.string}, &vals))[0].string.?);
     try std.testing.expect(findEv(&sink, 1, 11, comptime ti_iface.eventIndex("preedit_string").?) == null); // cleared by the bare done
