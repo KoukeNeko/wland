@@ -1301,8 +1301,8 @@ kinds 2/6/8 that are set),
 parents before what hangs from them, then
 for every surface with content one BUFFER (or BUFFER_LZ) holding its whole
 current image as one damage rect, then the current cursor, text_input,
-pointer_lock, touch_bound (for each app that has a wl_touch), selection
-and keyboard_locks_state EVENTs, then EVENT
+pointer_lock, touch_bound (for each app that has a wl_touch), selection,
+keyboard_locks_state and im_target EVENTs, then EVENT
 `synced`. Nothing but the FEATURE frame(s) is sent to a viewer before its
 init; CALLs before init are ignored. Every init starts the SURFACE diffing
 afresh: the relay forgets the records it sent before (they were another
@@ -1363,6 +1363,7 @@ u8  args[len]
 | 18 | acked | u32 conn, u32 surface, u32 serial, i32 w, i32 h (a commit applied the configure `serial` the app acked since its last commit; w×h is what it asked; before that commit's pixel frames) |
 | 19 | touch_bound | u32 conn, u32 bound (1: the app made its first wl_touch, the touch CALLs reach it; 0: it released its last — touch CALLs for it are ignored; not sent at the conn's close) |
 | 20 | drag_action | u32 action (what the app under the viewer's drag would do with a drop now: 1 copy, 2 move, 0 nothing — no app there, not accepted, no common action; sent on changes, 0 when the drag ends; not replayed: a drag ends with its viewer) |
+| 21 | im_target | u32 conn, u32 root (the window an input method's popups — role 6 — sit in: the conn and root surface of the text input it serves, what wland_im_target_conn / _root return; conn 0 = none; sent at the end of a step when it changed, and in the replay) |
 
 EVENTs keep the order the compositor made them in, relative to each other
 and to the pixel frames, CONN_OPEN/CONN_CLOSE and SURFACE frames around

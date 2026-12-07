@@ -176,6 +176,7 @@ export function createRemoteCore(options: RemoteCoreOptions): CoreExports {
   const { real, env, send, frameLen, log } = options;
   const surfaces = new Map<string, SurfaceRecord>(); // `${conn}:${surface}` → last SURFACE
   let positionsDirty = false;
+  let imConn = 0, imRoot = 0; // EVENT im_target
   let locks = options.locks & 3;
   let selection: { conn: number; mimes: string[] } = { conn: 0, mimes: [] };
   const dec = new TextDecoder();
@@ -281,6 +282,12 @@ export function createRemoteCore(options: RemoteCoreOptions): CoreExports {
       }
       case 19: { const conn = a.u32(), bound = a.u32(); return env.js_touch_bound(conn, bound); }
       case 20: return env.js_drag_action(a.u32());
+      case 21: { // the input method popups' window: the engine re-reads positions
+        imConn = a.u32();
+        imRoot = a.u32();
+        positionsDirty = true;
+        return;
+      }
       default: return; // an op this viewer does not know: skipped
     }
   }
@@ -436,10 +443,8 @@ export function createRemoteCore(options: RemoteCoreOptions): CoreExports {
       new Int32Array(real.memory.buffer, geometryAt, 4).set(r ? [r.gx, r.gy, r.gw, r.gh] : [0, 0, 0, 0]);
       return geometryAt;
     },
-    // shortcut: a session host's input method popups are not mirrored (never
-    // shown); mirror im_target when a session link needs a guest input method
-    wland_im_target_conn: () => 0,
-    wland_im_target_root: () => 0,
+    wland_im_target_conn: () => imConn,
+    wland_im_target_root: () => imRoot,
     wland_take_positions_dirty: () => {
       const d = positionsDirty;
       positionsDirty = false;

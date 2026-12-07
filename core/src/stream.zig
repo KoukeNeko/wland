@@ -872,6 +872,7 @@ pub const EventOp = enum(u16) {
     acked = 18,
     touch_bound = 19,
     drag_action = 20,
+    im_target = 21,
     _,
 };
 

@@ -109,6 +109,8 @@ pub const Session = struct {
     shadows: std.AutoHashMapUnmanaged(u64, Shadow) = .empty,
     /// keyboard_locks_state last sent (null: not since init)
     locks_sent: ?u32 = null,
+    /// im_target last sent, conn << 32 | root (null: not since init)
+    im_sent: ?u64 = null,
     /// read_selection ids of this viewer awaiting their answer
     pending_reads: std.ArrayList(u32) = .empty,
     /// selection EVENTs sent so far (set_selection's outcome check)
@@ -395,6 +397,7 @@ pub const Session = struct {
             const l = self.comp.lockState();
             const locks = @as(u32, @intFromBool(l.caps_lock)) | @as(u32, @intFromBool(l.num_lock)) << 1;
             if (self.locks_sent != locks) self.sendLocks(locks);
+            self.sendImTarget(false);
         }
         const v = self.to_viewer.finish();
         if (v.len > 0) {
@@ -686,6 +689,19 @@ pub const Session = struct {
         self.locks_sent = locks;
     }
 
+    /// EVENT im_target when the input method popups' window changed (or
+    /// always: the replay). The viewer re-reads positions on it.
+    fn sendImTarget(self: *Session, always: bool) void {
+        const t = self.comp.imTargetWindow();
+        const v = @as(u64, t.conn) << 32 | t.root;
+        if (!always and self.im_sent == v) return;
+        const w = self.beginEvent() orelse return;
+        w.u32_(t.conn) catch return;
+        w.u32_(t.root) catch return;
+        self.endEvent(.im_target);
+        self.im_sent = v;
+    }
+
     // the core's frames for the relay (wasm.zig's js_send path)
 
     fn coreSend(ctx: ?*anyopaque, conn_id: u32, bytes: []const u8) void {
@@ -816,6 +832,7 @@ pub const Session = struct {
         self.pending_reads.clearRetainingCapacity();
         self.to_viewer.clear();
         self.locks_sent = null;
+        self.im_sent = null;
         // what only the viewer held up ends; the apps are suspended
         self.comp.embedderGone();
         self.endStep();
@@ -984,6 +1001,7 @@ pub const Session = struct {
         self.synced = true;
         self.records.clearRetainingCapacity();
         self.locks_sent = null;
+        self.im_sent = null;
         self.replay();
         std.log.info("session: viewer init'ed (scene replayed)", .{});
     }
@@ -1018,6 +1036,7 @@ pub const Session = struct {
         c.replaySeat();
         const l = c.lockState();
         self.sendLocks(@as(u32, @intFromBool(l.caps_lock)) | @as(u32, @intFromBool(l.num_lock)) << 1);
+        self.sendImTarget(true);
         if (self.beginEvent() != null) self.endEvent(.synced);
     }
 

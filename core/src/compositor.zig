@@ -5839,6 +5839,15 @@ pub const Compositor = struct {
         }
     }
 
+    /// The window an input method's popups (role 6) sit in: the conn and
+    /// root surface of the text input it serves, conn 0 when none
+    /// (wland_im_target_*, the session's EVENT im_target).
+    pub fn imTargetWindow(self: *Compositor) struct { conn: u32, root: u32 } {
+        if (!self.im_active) return .{ .conn = 0, .root = 0 };
+        const t = self.conns.get(self.im_target) orelse return .{ .conn = 0, .root = 0 };
+        return .{ .conn = self.im_target, .root = self.surfaceRoot(self.im_target, t.ti_focus_surface) };
+    }
+
     /// The method's popups under the caret of the text input it serves
     /// (x/y from that window's root, which the embedder parents them to),
     /// each told where the caret is from its own origin: just above it.
@@ -7492,6 +7501,9 @@ test "input-method-v2: activated by the active text input, grab takes its keys, 
     try std.testing.expectEqual(@as(i32, -16), rect[1].int);
     try std.testing.expectEqual(@as(i32, 10), comp.surfaceAbs(2, 6).x);
     try std.testing.expectEqual(@as(i32, 36), comp.surfaceAbs(2, 6).y);
+    // the popups' window: the app's toplevel
+    try std.testing.expectEqual(@as(u32, 1), comp.imTargetWindow().conn);
+    try std.testing.expectEqual(@as(u32, 8), comp.imTargetWindow().root);
 
     // a key goes to the grab, not the app
     sink.events.clearRetainingCapacity();
@@ -7529,6 +7541,7 @@ test "input-method-v2: activated by the active text input, grab takes its keys, 
     try comp.onWire(1, wire.encodeMessage(&buf, 11, 2, &.{})); // disable
     try comp.onWire(1, wire.encodeMessage(&buf, 11, 7, &.{}));
     try std.testing.expect(findEv(&sink, 2, 7, comptime im_iface.eventIndex("deactivate").?) != null);
+    try std.testing.expectEqual(@as(u32, 0), comp.imTargetWindow().conn);
     sink.events.clearRetainingCapacity();
     comp.keyboardKey(1, 6, 30, false);
     try std.testing.expect(findEv(&sink, 1, 7, 3) != null);

@@ -254,6 +254,24 @@ test('scene replay: surfaces, titles, regions, states and commits from the SURFA
   ]);
 });
 
+test('EVENT 21 im_target: an input method popup (role 6) commits into the window it names; a change re-places it as a position event, none hides it', async () => {
+  const { link, events } = await setup();
+  link.cb!.onMessage(msg(feature(4, u64(SID)), connOpen(7), connOpen(8),
+    surface(7, 10, { role: 1, root: 10 }), event(3, u32(7, 10, 1)),
+    event(21, u32(7, 10)), event(13)));
+  events.length = 0;
+  link.cb!.onMessage(msg(surface(8, 6, { role: 6, root: 6, x: 10, y: 36 }), event(3, u32(8, 6, 6)), buffer(8, 6, 2, 2, 0x22)));
+  const commit = events.find((e) => e.type === 'commit');
+  assert.deepEqual([commit.surface, commit.role, commit.x, commit.y, commit.target], [6, 6, 10, 36, { conn: 7, root: 10 }]);
+  // the text input moved to another window of the app, then the method went inactive
+  link.cb!.onMessage(msg(connOpen(9), surface(9, 3, { role: 1, root: 3 }), event(21, u32(9, 3))));
+  link.cb!.onMessage(msg(event(21, u32(0, 0))));
+  assert.deepEqual(events.filter((e) => e.type === 'position'), [
+    { type: 'position', conn: 8, surface: 6, x: 10, y: 36, z: 0, target: { conn: 9, root: 3 } },
+    { type: 'position', conn: 8, surface: 6, x: 10, y: 36, z: 0, target: null },
+  ]);
+});
+
 test('input and window calls are CALL frames with the contract\'s bytes', async () => {
   const { link, engine, take } = await setup();
   link.cb!.onMessage(msg(feature(4, u64(SID)), connOpen(7), event(13)));

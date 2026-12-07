@@ -462,13 +462,11 @@ export fn wland_surface_parent(conn_id: u32, surface_id: u32) u32 {
 /// surface of the text input it serves (0: none). Their abs x/y count
 /// from that root's origin.
 export fn wland_im_target_conn() u32 {
-    return if (compositor.im_active) compositor.im_target else 0;
+    return compositor.imTargetWindow().conn;
 }
 
 export fn wland_im_target_root() u32 {
-    if (!compositor.im_active) return 0;
-    const conn = compositor.conns.get(compositor.im_target) orelse return 0;
-    return compositor.surfaceRoot(compositor.im_target, conn.ti_focus_surface);
+    return compositor.imTargetWindow().root;
 }
 
 /// A subsurface's rank in its parent's stack: 1, 2, … above the parent,

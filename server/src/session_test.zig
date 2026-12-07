@@ -352,6 +352,10 @@ fn expectReplay(gpa: std.mem.Allocator, v: *const Viewer, from: usize, conn: u32
     // the selection (nobody's) and the lock state precede synced
     try std.testing.expect(v.findEvent(from, .selection).? < synced);
     try std.testing.expect(v.findEvent(from, .keyboard_locks_state).? < synced);
+    // no input method: im_target says none, before synced
+    const im_at = v.findEvent(from, .im_target).?;
+    try std.testing.expect(im_at < synced);
+    try std.testing.expectEqualSlices(u8, &(le(0) ++ le(0)), v.frames.items[im_at].parse().event.args);
 }
 
 test "session: FEATURE session first, nothing before init, init replays the scene; a viewer that goes leaves the app connected, the next one gets the scene with the whole current image" {
